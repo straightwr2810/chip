@@ -155,7 +155,6 @@ jobs:
           import android.text.InputFilter
           import android.text.InputType
           import android.widget.Button
-          import android.widget.CheckBox
           import android.widget.EditText
           import android.widget.ImageView
           import android.widget.LinearLayout
@@ -175,24 +174,18 @@ jobs:
           import java.io.File
           import java.nio.ByteBuffer
           import java.nio.charset.CodingErrorAction
-          import java.security.MessageDigest
-          import java.security.SecureRandom
           import java.security.Security
-          import java.security.cert.CertificateFactory
-          import java.security.cert.X509Certificate
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
 
           class MainActivity : Activity(), NfcAdapter.ReaderCallback {
 
-              private val REQ_CSCA = 11
               private val REQ_QR = 13
 
               private lateinit var edId: EditText
               private lateinit var edDob: EditText
               private lateinit var edExp: EditText
-              private lateinit var chkHex: CheckBox
               private lateinit var tvStatus: TextView
               private lateinit var tvOut: TextView
               private lateinit var img: ImageView
@@ -216,9 +209,6 @@ jobs:
                   edDob = makeField("Ngày sinh (ddMMyyyy, vd 25011995)", prefs.getString("dob", ""), 8)
                   edExp = makeField("Ngày hết hạn (ddMMyyyy)", prefs.getString("exp", ""), 8)
 
-                  chkHex = CheckBox(this)
-                  chkHex.text = "Hiện thêm dữ liệu HEX thô"
-
                   tvStatus = TextView(this)
                   tvStatus.text = "Quét QR mặt trước thẻ (tuỳ chọn) rồi áp thẻ CCCD vào mặt lưng điện thoại"
                   tvStatus.setPadding(0, 16, 0, 16)
@@ -226,15 +216,6 @@ jobs:
                   val btnQr = Button(this)
                   btnQr.text = "Quét mã QR mặt trước thẻ (tự điền số CCCD + ngày sinh)"
                   btnQr.setOnClickListener { captureQr() }
-
-                  val btnCsca = Button(this)
-                  btnCsca.text = "Nạp chứng thư CSCA (.cer/.crt/.pem/.p7b) - tuỳ chọn"
-                  btnCsca.setOnClickListener {
-                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                      i.addCategory(Intent.CATEGORY_OPENABLE)
-                      i.type = "*/*"
-                      try { startActivityForResult(i, REQ_CSCA) } catch (e: Exception) { toast("Không mở được trình chọn file") }
-                  }
 
                   val btnCopy = Button(this)
                   btnCopy.text = "Sao chép toàn bộ kết quả"
@@ -265,10 +246,8 @@ jobs:
                   col.addView(edId)
                   col.addView(edDob)
                   col.addView(edExp)
-                  col.addView(chkHex)
                   col.addView(tvStatus)
                   col.addView(btnQr)
-                  col.addView(btnCsca)
                   col.addView(btnCopy)
                   col.addView(btnShare)
                   col.addView(img)
@@ -316,10 +295,7 @@ jobs:
               override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
                   super.onActivityResult(requestCode, resultCode, data)
                   if (resultCode != RESULT_OK) return
-                  if (requestCode == REQ_CSCA) {
-                      val uri: Uri? = data?.data
-                      if (uri != null) importCsca(uri)
-                  } else if (requestCode == REQ_QR) {
+                  if (requestCode == REQ_QR) {
                       onQrCaptured()
                   }
               }
@@ -412,40 +388,6 @@ jobs:
                   log("Nội dung QR thô: " + raw)
               }
 
-              // ===================== CSCA =====================
-
-              private fun importCsca(uri: Uri) {
-                  try {
-                      val stream = contentResolver.openInputStream(uri)
-                      val bytes = stream?.use { it.readBytes() }
-                      if (bytes == null) return
-                      val certs = CertificateFactory.getInstance("X.509").generateCertificates(ByteArrayInputStream(bytes))
-                      if (certs.isEmpty()) {
-                          toast("File không chứa chứng thư X.509")
-                          return
-                      }
-                      val dir = File(filesDir, "csca")
-                      dir.mkdirs()
-                      File(dir, "csca_" + System.currentTimeMillis() + ".bin").writeBytes(bytes)
-                      toast("Đã nạp " + certs.size + " chứng thư CSCA")
-                  } catch (e: Exception) {
-                      toast("File không phải chứng thư hợp lệ: " + e.message)
-                  }
-              }
-
-              private fun loadCsca(): List<X509Certificate> {
-                  val res = ArrayList<X509Certificate>()
-                  val files = File(filesDir, "csca").listFiles() ?: return res
-                  val cf = CertificateFactory.getInstance("X.509")
-                  for (f in files) {
-                      try {
-                          val certs = cf.generateCertificates(ByteArrayInputStream(f.readBytes()))
-                          for (c in certs) if (c is X509Certificate) res.add(c)
-                      } catch (e: Exception) {}
-                  }
-                  return res
-              }
-
               // ===================== NFC =====================
 
               override fun onTagDiscovered(tag: Tag) {
@@ -479,10 +421,13 @@ jobs:
                   return s
               }
 
+              private var lastReadError: String? = null
+
               private fun readFile(ps: PassportService, fid: Int): ByteArray? {
                   return try {
                       ps.getInputStream(fid.toShort()).use { it.readBytes() }
                   } catch (e: Throwable) {
+                      lastReadError = e.javaClass.simpleName + ": " + (e.cause?.message ?: e.message ?: "không rõ")
                       null
                   }
               }
@@ -614,7 +559,6 @@ jobs:
                       return
                   }
 
-                  val showHex = chkHex.isChecked
                   val ids = LinkedHashMap<Int, String>()
                   ids[0x011C] = "EF.CardAccess"
                   ids[0x011E] = "EF.COM"
@@ -628,258 +572,32 @@ jobs:
                   for (entry in ids) {
                       val fid = entry.key
                       val name = entry.value
+                      lastReadError = null
                       val data = readFile(svc, fid)
                       if (data == null) {
-                          if (name.startsWith("EF.DG") || name == "EF.SOD" || name == "EF.COM") {
+                          if (name.startsWith("EF.DG") || name == "EF.SOD" || name == "EF.COM" || name == "EF.CardAccess") {
                               var hint = ""
                               if (name == "EF.DG3" || name == "EF.DG4") hint = " (vân tay/mống mắt: cần EAC, điện thoại thường không đọc được)"
-                              log("\n--- " + name + ": không đọc được / không tồn tại" + hint)
+                              val why = lastReadError
+                              log("\n--- " + name + ": không đọc được / không tồn tại" + hint + (if (why != null) " [" + why + "]" else ""))
                           }
                           continue
                       }
                       raw[name] = data
                       sizes.put(name, data.size)
                       log("\n=== " + name + " (" + data.size + " bytes) ===")
-                      try {
-                          when (name) {
-                              "EF.DG1" -> describeDg1(data)
-                              "EF.DG2" -> showImage(data)
-                              "EF.DG13" -> describeDg13(data, idRaw)
-                              "EF.DG14" -> describeDg14(data)
-                              "EF.SOD" -> describeSod(data)
-                          }
-                      } catch (e: Throwable) {
-                          log("(Không phân tích được " + name + ": " + e.javaClass.simpleName + ": " + e.message + ")")
+                      if (name == "EF.DG2") {
+                          try { showImage(data) } catch (e: Throwable) { log("(Không tách được ảnh: " + e.message + ")") }
                       }
                       val sb = StringBuilder()
                       walk(data, 0, data.size, 0, sb, null)
-                      log("Cấu trúc TLV:\n" + sb.toString())
-                      if (showHex) {
-                          val part = if (name == "EF.DG2") data.copyOf(minOf(data.size, 256)) else data
-                          log("HEX:\n" + hex(part))
-                      }
+                      log("Cấu trúc TLV (dữ liệu thô, chưa diễn giải):\n" + sb.toString())
+                      log("HEX đầy đủ:\n" + hex(data))
                   }
                   json.put("files", sizes)
-
-                  try { activeAuth(svc, raw) } catch (e: Throwable) { log("AA lỗi: " + e.javaClass.simpleName + ": " + e.message) }
                   try { svc.close() } catch (e: Exception) {}
 
-                  log("\n=== PASSIVE AUTHENTICATION (đối chiếu hash với SOD + chuỗi chứng thư) ===")
-                  try { passiveAuth(raw) } catch (e: Throwable) { log("Không kiểm tra được: " + e.javaClass.simpleName + ": " + e.message) }
-
                   try { saveDump(raw) } catch (e: Throwable) { log("Không lưu được file: " + e.message) }
-              }
-
-              private fun describeDg1(data: ByteArray) {
-                  val dg1 = newObj("org.jmrtd.lds.icao.DG1File", ByteArrayInputStream(data))
-                  val m = call(dg1, "getMRZInfo") ?: return
-                  fun g(n: String): String {
-                      return try { call(m, "get" + n)?.toString() ?: "" } catch (e: Throwable) { "?" }
-                  }
-                  log("Loại giấy tờ: " + g("DocumentCode"))
-                  log("Nước cấp: " + g("IssuingState"))
-                  log("Họ tên (MRZ): " + g("PrimaryIdentifier") + " " + g("SecondaryIdentifier"))
-                  log("Quốc tịch: " + g("Nationality"))
-                  log("Số tài liệu: " + g("DocumentNumber"))
-                  log("Số cá nhân/CCCD: " + g("PersonalNumber"))
-                  log("Ngày sinh (yyMMdd): " + g("DateOfBirth"))
-                  log("Giới tính: " + g("Gender"))
-                  log("Ngày hết hạn (yyMMdd): " + g("DateOfExpiry"))
-                  log("MRZ thô:\n" + m.toString())
-                  val mrz = JSONObject()
-                  mrz.put("documentCode", g("DocumentCode"))
-                  mrz.put("issuingState", g("IssuingState"))
-                  mrz.put("primaryIdentifier", g("PrimaryIdentifier"))
-                  mrz.put("secondaryIdentifier", g("SecondaryIdentifier"))
-                  mrz.put("nationality", g("Nationality"))
-                  mrz.put("documentNumber", g("DocumentNumber"))
-                  mrz.put("personalNumber", g("PersonalNumber"))
-                  mrz.put("dateOfBirth", g("DateOfBirth"))
-                  mrz.put("gender", g("Gender"))
-                  mrz.put("dateOfExpiry", g("DateOfExpiry"))
-                  mrz.put("raw", m.toString())
-                  json.put("mrz", mrz)
-              }
-
-              private fun describeDg13(data: ByteArray, idRaw: String) {
-                  val leaves = mutableListOf<String>()
-                  walk(data, 0, data.size, 0, null, leaves)
-
-                  // 1) Luôn in TOÀN BỘ giá trị đọc được trước tiên, không bỏ sót cái nào,
-                  //    kể cả khi chưa đoán được tên trường (ví dụ thông tin người thân nếu thẻ có lưu).
-                  log("TẤT CẢ GIÁ TRỊ ĐỌC ĐƯỢC TRONG DG13 (" + leaves.size + " mục, theo đúng thứ tự trên chip):")
-                  val allList = JSONObject()
-                  for (i in leaves.indices) {
-                      val v = leaves[i]
-                      log("  [" + i + "] " + (if (v.isEmpty()) "(trống)" else v))
-                      allList.put(i.toString(), v)
-                  }
-
-                  // 2) Thử gán nhãn tiếng Việt cho dễ đọc (chỉ mang tính tham khảo).
-                  val labels = listOf(
-                      "Số định danh (CCCD)", "Họ và tên", "Ngày sinh", "Giới tính", "Quốc tịch", "Dân tộc",
-                      "Tôn giáo", "Quê quán", "Nơi thường trú", "Đặc điểm nhận dạng", "Ngày cấp",
-                      "Ngày hết hạn", "Họ tên cha", "Họ tên mẹ", "Họ tên vợ/chồng", "Số CMND cũ"
-                  )
-                  var start = leaves.indexOf(idRaw)
-                  if (start < 0) start = 0
-                  log("\nGÁN NHÃN THAM KHẢO (đoán theo thứ tự thường gặp, có thể lệch - đối chiếu danh sách [i] ở trên để chắc chắn):")
-                  val fields = JSONObject()
-                  for (i in labels.indices) {
-                      val v0 = leaves.getOrNull(start + i) ?: break
-                      var v = v0
-                      val label = labels[i]
-                      if (label.startsWith("Ngày") && v.length == 8 && v.all { it.isDigit() }) {
-                          v = v.substring(0, 2) + "/" + v.substring(2, 4) + "/" + v.substring(4)
-                      }
-                      log("  " + label + ": " + (if (v.isEmpty()) "(trống)" else v))
-                      fields.put(label, v)
-                  }
-                  val extra = leaves.drop(start + labels.size)
-                  if (extra.isNotEmpty()) {
-                      log("  Giá trị còn lại chưa đoán được tên (có thể là thông tin người thân khác, nếu thẻ có lưu): " + extra.joinToString(" | "))
-                      fields.put("extra", extra.joinToString(" | "))
-                  }
-                  json.put("dg13_all", allList)
-                  json.put("dg13", fields)
-              }
-
-              private fun describeDg14(data: ByteArray) {
-                  val f = newObj("org.jmrtd.lds.icao.DG14File", ByteArrayInputStream(data))
-                  val infos = call(f, "getSecurityInfos") as Collection<*>
-                  log("DG14 (thông tin bảo mật Chip/Terminal Authentication): " + infos.size + " mục")
-                  for (info in infos) log(" - " + info)
-                  log("(App chưa thực hiện Chip Authentication/EAC.)")
-              }
-
-              private fun describeSod(data: ByteArray) {
-                  val sod = newObj("org.jmrtd.lds.SODFile", ByteArrayInputStream(data))
-                  log("Thuật toán digest: " + call(sod, "getDigestAlgorithm"))
-                  try { log("Thuật toán ký: " + call(sod, "getDigestEncryptionAlgorithm")) } catch (e: Throwable) {}
-                  val c = call(sod, "getDocSigningCertificate") as X509Certificate
-                  log("Chứng thư ký (DS):\n subject=" + c.subjectDN + "\n issuer=" + c.issuerDN + "\n hiệu lực: " + c.notBefore + " -> " + c.notAfter + "\n serial=" + c.serialNumber.toString(16))
-                  val hashes = call(sod, "getDataGroupHashes") as Map<*, *>
-                  val sortedKeys = hashes.keys.map { it as Int }.sorted()
-                  for (k in sortedKeys) log("Hash DG" + k + ": " + hex(hashes[k] as ByteArray))
-              }
-
-              private fun activeAuth(svc: PassportService, raw: Map<String, ByteArray>) {
-                  log("\n=== ACTIVE AUTHENTICATION (kiểm tra chip gốc, chống sao chép) ===")
-                  val d = raw["EF.DG15"]
-                  if (d == null) {
-                      log("Thẻ không có DG15 nên không hỗ trợ AA")
-                      json.put("activeAuth", "không có DG15")
-                      return
-                  }
-                  val dg15 = newObj("org.jmrtd.lds.icao.DG15File", ByteArrayInputStream(d))
-                  val pub = call(dg15, "getPublicKey") as java.security.PublicKey
-                  log("Khoá công khai AA: " + pub.algorithm)
-                  val challenge = ByteArray(8)
-                  SecureRandom().nextBytes(challenge)
-                  val rsa = pub.algorithm.equals("RSA", true)
-                  val dig = if (rsa) "SHA-1" else "SHA-256"
-                  val sig = if (rsa) "SHA1withRSA/ISO9796-2" else "SHA256withECDSA"
-                  val attempts = listOf(
-                      arrayOf<Any?>(pub, dig, sig, challenge),
-                      arrayOf<Any?>(pub, null, null, challenge),
-                      arrayOf<Any?>(pub, challenge)
-                  )
-                  val methods = svc.javaClass.methods.filter { it.name == "doAA" }
-                  if (methods.isEmpty()) log("Phiên bản thư viện không có doAA")
-                  for (m in methods) {
-                      for (args in attempts) {
-                          if (args.size != m.parameterCount) continue
-                          try {
-                              val res = m.invoke(svc, *args)
-                              log("Chip đã trả lời thử thách AA, thư viện không báo lỗi. Kết quả: " + res)
-                              log("(Cần kiểm chứng thực tế: thư viện ném lỗi nếu chữ ký sai, nhưng hành vi phụ thuộc phiên bản.)")
-                              json.put("activeAuth", "chip trả lời, không lỗi")
-                              return
-                          } catch (e: Throwable) {
-                              log("AA thử lại: " + (e.cause?.message ?: e.message))
-                          }
-                      }
-                  }
-                  json.put("activeAuth", "không thực hiện được")
-              }
-
-              private fun passiveAuth(raw: Map<String, ByteArray>) {
-                  val sodBytes = raw["EF.SOD"]
-                  if (sodBytes == null) {
-                      log("Không có EF.SOD nên không kiểm tra được")
-                      return
-                  }
-                  val sod = newObj("org.jmrtd.lds.SODFile", ByteArrayInputStream(sodBytes))
-                  val digestAlg = call(sod, "getDigestAlgorithm") as String
-                  val md = MessageDigest.getInstance(digestAlg)
-                  val pa = JSONObject()
-                  val hashes = call(sod, "getDataGroupHashes") as Map<*, *>
-                  val sortedKeys = hashes.keys.map { it as Int }.sorted()
-                  for (n in sortedKeys) {
-                      val h = hashes[n] as ByteArray
-                      val d = raw["EF.DG" + n]
-                      if (d == null) {
-                          log("DG" + n + ": có trong SOD nhưng không đọc được")
-                          pa.put("DG" + n, "không đọc được")
-                      } else {
-                          md.reset()
-                          val ok = md.digest(d).contentEquals(h)
-                          log("DG" + n + ": " + (if (ok) "KHỚP ✓" else "KHÔNG KHỚP ✗"))
-                          pa.put("DG" + n, if (ok) "khớp" else "không khớp")
-                      }
-                  }
-                  val ds = call(sod, "getDocSigningCertificate") as X509Certificate
-                  try {
-                      val r = call(sod, "checkDocSignature", ds)
-                      if (r == false) {
-                          log("Chữ ký SOD KHÔNG khớp chứng thư DS ✗")
-                          pa.put("sodSignature", "không khớp")
-                      } else {
-                          log("Chữ ký SOD khớp chứng thư DS ✓")
-                          pa.put("sodSignature", "hợp lệ với chứng thư DS")
-                      }
-                  } catch (e: NoSuchElementException) {
-                      log("Phiên bản thư viện không có hàm kiểm tra chữ ký SOD, bỏ qua bước này")
-                      pa.put("sodSignature", "bỏ qua (thư viện không hỗ trợ)")
-                  } catch (e: Throwable) {
-                      log("Chữ ký SOD không xác minh được: " + (e.cause?.message ?: e.message))
-                      pa.put("sodSignature", "lỗi: " + (e.cause?.message ?: e.message))
-                  }
-                  try {
-                      ds.checkValidity()
-                      log("Chứng thư DS còn hạn ✓")
-                  } catch (e: Exception) {
-                      log("Chứng thư DS: " + e.message + " (DS có thể hết hạn nhưng vẫn hợp lệ tại thời điểm cấp thẻ)")
-                  }
-
-                  val cscas = loadCsca()
-                  log("Số chứng thư CSCA đã nạp: " + cscas.size)
-                  if (cscas.isEmpty()) {
-                      log("Chưa nạp CSCA nên chưa xác thực được chuỗi tin cậy tới Bộ Công an. Dùng nút 'Nạp chứng thư CSCA'.")
-                      pa.put("cscaChain", "chưa nạp CSCA")
-                  } else {
-                      val cand = cscas.filter { it.subjectX500Principal == ds.issuerX500Principal }
-                      if (cand.isEmpty()) {
-                          log("Không có CSCA nào trùng issuer của DS (" + ds.issuerX500Principal + ")")
-                          pa.put("cscaChain", "không có CSCA trùng issuer")
-                      } else {
-                          var ok = false
-                          for (c in cand) {
-                              try {
-                                  ds.verify(c.publicKey)
-                                  ok = true
-                                  log("Chuỗi chứng thư: DS được ký bởi CSCA '" + c.subjectX500Principal + "' ✓")
-                                  try { c.checkValidity() } catch (e: Exception) { log("(CSCA: " + e.message + ")") }
-                                  break
-                              } catch (e: Exception) {
-                                  log("DS không được ký bởi CSCA '" + c.subjectX500Principal + "': " + e.message)
-                              }
-                          }
-                          pa.put("cscaChain", if (ok) "hợp lệ" else "không hợp lệ")
-                      }
-                  }
-                  log("(Chưa kiểm tra danh sách thu hồi CRL.)")
-                  json.put("passiveAuth", pa)
               }
 
               private fun showImage(data: ByteArray) {
@@ -966,6 +684,8 @@ jobs:
                           sb?.append(pad)?.append("[" + tag + "] {\n")
                           walk(b, p, p + len, d + 1, sb, leaves)
                           sb?.append(pad)?.append("}\n")
+                      } else if (tag == "5C") {
+                          sb?.append(pad)?.append("[" + tag + "] ")?.append(tagListStr(b, p, len))?.append('\n')
                       } else {
                           sb?.append(pad)?.append("[" + tag + "] ")?.append(valueStr(b, p, len))?.append('\n')
                           if (leaves != null && first != 0x02 && first != 0x06) {
@@ -991,6 +711,25 @@ jobs:
                   } catch (e: Exception) {
                       null
                   }
+              }
+
+              // [5C] trong EF.COM là danh sách tag các DG mà chip khai báo có, mỗi byte là 1 tag ICAO 9303
+              // chuẩn (ví dụ 0x61=DG1, 0x75=DG2...). Đây KHÔNG phải văn bản, nên không được giải mã UTF-8
+              // (trước đây app lỡ dịch thành chữ như "aucmon" - là chính 6 byte tag này đọc theo bảng ASCII).
+              private val dgTagMap = mapOf(
+                  0x61 to "DG1", 0x75 to "DG2", 0x63 to "DG3", 0x76 to "DG4", 0x65 to "DG5",
+                  0x66 to "DG6", 0x67 to "DG7", 0x68 to "DG8", 0x69 to "DG9", 0x6A to "DG10",
+                  0x6B to "DG11", 0x6C to "DG12", 0x6D to "DG13", 0x6E to "DG14", 0x6F to "DG15", 0x70 to "DG16"
+              )
+
+              private fun tagListStr(b: ByteArray, p: Int, len: Int): String {
+                  val parts = ArrayList<String>()
+                  for (i in 0 until len) {
+                      val v = b[p + i].toInt() and 0xFF
+                      val dg = dgTagMap[v]
+                      parts.add(String.format("%02X", v) + (if (dg != null) "(" + dg + ")" else ""))
+                  }
+                  return "danh sách tag chip khai báo có: " + parts.joinToString(" ")
               }
 
               private fun valueStr(b: ByteArray, p: Int, len: Int): String {
