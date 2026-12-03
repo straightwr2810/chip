@@ -172,8 +172,6 @@ jobs:
           import org.json.JSONObject
           import java.io.ByteArrayInputStream
           import java.io.File
-          import java.nio.ByteBuffer
-          import java.nio.charset.CodingErrorAction
           import java.security.Security
           import java.text.SimpleDateFormat
           import java.util.Date
@@ -519,11 +517,8 @@ jobs:
                   val dob = dobRaw.substring(6, 8) + dobRaw.substring(2, 4) + dobRaw.substring(0, 2)
                   val exp = expRaw.substring(6, 8) + expRaw.substring(2, 4) + expRaw.substring(0, 2)
 
-                  log("=== THÔNG TIN NFC / THẺ ===")
                   log("UID: " + hex(tag.id))
-                  log("Công nghệ: " + tag.techList.joinToString())
                   json.put("uid", hex(tag.id))
-                  json.put("techList", tag.techList.joinToString())
                   val iso = IsoDep.get(tag)
                   if (iso == null) {
                       log("Thẻ không hỗ trợ IsoDep (ISO 14443-4)")
@@ -533,15 +528,14 @@ jobs:
                   iso.connect()
                   val ats = iso.historicalBytes
                   if (ats != null) {
-                      log("Historical bytes (ATS): " + hex(ats))
+                      log("ATS: " + hex(ats))
                       json.put("historicalBytes", hex(ats))
                   }
                   val hlr = iso.hiLayerResponse
                   if (hlr != null) {
-                      log("Hi-layer response (type B): " + hex(hlr))
+                      log("Hi-layer response: " + hex(hlr))
                       json.put("hiLayerResponse", hex(hlr))
                   }
-                  log("Max transceive: " + iso.maxTransceiveLength + " bytes | Extended APDU: " + iso.isExtendedLengthApduSupported)
 
                   val candidates = listOf(idRaw.takeLast(9), idRaw)
                   var ps: PassportService? = null
@@ -627,14 +621,11 @@ jobs:
                       }
                       raw[name] = data
                       sizes.put(name, data.size)
-                      log("\n=== " + name + " (" + data.size + " bytes) ===")
+                      log("\n" + name + ":")
+                      log(hex(data))
                       if (name == "EF.DG2") {
-                          try { showImage(data) } catch (e: Throwable) { log("(Không tách được ảnh: " + e.message + ")") }
+                          try { showImage(data) } catch (e: Throwable) {}
                       }
-                      val sb = StringBuilder()
-                      walk(data, 0, data.size, 0, sb, null)
-                      log("Cấu trúc TLV (dữ liệu thô, chưa diễn giải):\n" + sb.toString())
-                      log("HEX đầy đủ:\n" + hex(data))
                   }
                   json.put("files", sizes)
                   try { svc?.close() } catch (e: Exception) {}
@@ -644,19 +635,11 @@ jobs:
 
               private fun showImage(data: ByteArray) {
                   val idx = findImage(data)
-                  if (idx < 0) {
-                      log("Không tìm thấy ảnh JPEG trong DG2 (có thể ảnh ở định dạng JPEG2000, chưa hỗ trợ hiển thị)")
-                      return
-                  }
+                  if (idx < 0) return
                   val bytes = data.copyOfRange(idx, data.size)
                   faceBytes = bytes
                   val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                  if (bmp != null) {
-                      log("Ảnh chân dung: " + bytes.size + " bytes (offset " + idx + "), " + bmp.width + "x" + bmp.height)
-                      runOnUiThread { img.setImageBitmap(bmp) }
-                  } else {
-                      log("Ảnh chân dung: " + bytes.size + " bytes (offset " + idx + "), giải mã thất bại")
-                  }
+                  if (bmp != null) runOnUiThread { img.setImageBitmap(bmp) }
               }
 
               private fun findImage(b: ByteArray): Int {
@@ -685,102 +668,6 @@ jobs:
                   log("\nĐã lưu file thô (.bin), ảnh, report.txt và report.json tại:\n" + dir.absolutePath)
                   File(dir, "report.txt").writeText(synchronized(out) { out.toString() })
                   File(dir, "report.json").writeText(json.toString(2))
-              }
-
-              // Parser BER-TLV: in cây dữ liệu và/hoặc gom các giá trị lá dạng văn bản
-              private fun walk(b: ByteArray, s: Int, e: Int, d: Int, sb: StringBuilder?, leaves: MutableList<String>?) {
-                  var p = s
-                  val pad = "  ".repeat(d)
-                  while (p < e) {
-                      val first = b[p].toInt() and 0xFF
-                      p++
-                      var tag = String.format("%02X", first)
-                      if ((first and 0x1F) == 0x1F) {
-                          while (p < e) {
-                              val t = b[p].toInt() and 0xFF
-                              p++
-                              tag += String.format("%02X", t)
-                              if ((t and 0x80) == 0) break
-                          }
-                      }
-                      if (p >= e) break
-                      var len = b[p].toInt() and 0xFF
-                      p++
-                      if ((len and 0x80) != 0) {
-                          val n = len and 0x7F
-                          len = 0
-                          var k = 0
-                          while (k < n) {
-                              if (p < e) {
-                                  len = (len shl 8) or (b[p].toInt() and 0xFF)
-                                  p++
-                              }
-                              k++
-                          }
-                      }
-                      if (len < 0 || p + len > e) {
-                          sb?.append(pad)?.append("[" + tag + "] (độ dài không hợp lệ)\n")
-                          return
-                      }
-                      if ((first and 0x20) != 0) {
-                          sb?.append(pad)?.append("[" + tag + "] {\n")
-                          walk(b, p, p + len, d + 1, sb, leaves)
-                          sb?.append(pad)?.append("}\n")
-                      } else if (tag == "5C") {
-                          sb?.append(pad)?.append("[" + tag + "] ")?.append(tagListStr(b, p, len))?.append('\n')
-                      } else {
-                          sb?.append(pad)?.append("[" + tag + "] ")?.append(valueStr(b, p, len))?.append('\n')
-                          if (leaves != null && first != 0x02 && first != 0x06) {
-                              if (len == 0) {
-                                  leaves.add("")
-                              } else {
-                                  val txt = decodeText(b, p, len)
-                                  if (txt != null) leaves.add(txt)
-                              }
-                          }
-                      }
-                      p += len
-                  }
-              }
-
-              private fun decodeText(b: ByteArray, p: Int, len: Int): String? {
-                  return try {
-                      val dec = Charsets.UTF_8.newDecoder()
-                          .onMalformedInput(CodingErrorAction.REPORT)
-                          .onUnmappableCharacter(CodingErrorAction.REPORT)
-                      val s = dec.decode(ByteBuffer.wrap(b, p, len)).toString()
-                      if (s.all { !it.isISOControl() }) s else null
-                  } catch (e: Exception) {
-                      null
-                  }
-              }
-
-              // [5C] trong EF.COM là danh sách tag các DG mà chip khai báo có, mỗi byte là 1 tag ICAO 9303
-              // chuẩn (ví dụ 0x61=DG1, 0x75=DG2...). Đây KHÔNG phải văn bản, nên không được giải mã UTF-8
-              // (trước đây app lỡ dịch thành chữ như "aucmon" - là chính 6 byte tag này đọc theo bảng ASCII).
-              private val dgTagMap = mapOf(
-                  0x61 to "DG1", 0x75 to "DG2", 0x63 to "DG3", 0x76 to "DG4", 0x65 to "DG5",
-                  0x66 to "DG6", 0x67 to "DG7", 0x68 to "DG8", 0x69 to "DG9", 0x6A to "DG10",
-                  0x6B to "DG11", 0x6C to "DG12", 0x6D to "DG13", 0x6E to "DG14", 0x6F to "DG15", 0x70 to "DG16"
-              )
-
-              private fun tagListStr(b: ByteArray, p: Int, len: Int): String {
-                  val parts = ArrayList<String>()
-                  for (i in 0 until len) {
-                      val v = b[p + i].toInt() and 0xFF
-                      val dg = dgTagMap[v]
-                      parts.add(String.format("%02X", v) + (if (dg != null) "(" + dg + ")" else ""))
-                  }
-                  return "danh sách tag chip khai báo có: " + parts.joinToString(" ")
-              }
-
-              private fun valueStr(b: ByteArray, p: Int, len: Int): String {
-                  if (len == 0) return "(rỗng)"
-                  val txt = decodeText(b, p, len)
-                  if (txt != null) return "\"" + txt + "\""
-                  val shown = minOf(len, 48)
-                  val h = hex(b.copyOfRange(p, p + shown))
-                  return if (len > shown) h + "… (" + len + " bytes)" else h + " (" + len + " bytes)"
               }
 
               private fun hex(b: ByteArray): String {
