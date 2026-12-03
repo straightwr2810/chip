@@ -487,6 +487,24 @@ jobs:
                   return false
               }
 
+              // Khi kết nối NFC bị rớt giữa chừng (lệch thẻ khỏi điện thoại), phiên làm việc an toàn
+              // cũng mất theo, nên phải kết nối lại và xác thực lại (PACE/BAC) bằng đúng khoá cũ
+              // trước khi đọc tiếp. Không làm vậy thì mọi lần đọc sau khi rớt kết nối sẽ thất bại dây chuyền.
+              private fun reauth(iso: IsoDep, key: BACKey, pace: Boolean): PassportService? {
+                  return try {
+                      val s = newSession(iso, true)
+                      if (pace) {
+                          if (!tryPace(s, key)) s.doBAC(key)
+                      } else {
+                          s.doBAC(key)
+                      }
+                      s
+                  } catch (e: Throwable) {
+                      lastReadError = "Kết nối lại thất bại: " + e.javaClass.simpleName + ": " + (e.cause?.message ?: e.message ?: "không rõ")
+                      null
+                  }
+              }
+
               private fun readCard(tag: Tag) {
                   val idRaw = edId.text.toString().trim()
                   val dobRaw = edDob.text.toString().trim()
@@ -528,6 +546,8 @@ jobs:
                   val candidates = listOf(idRaw.takeLast(9), idRaw)
                   var ps: PassportService? = null
                   var reconnect = false
+                  var winKey: BACKey? = null
+                  var winPace = false
                   outer@ for (num in candidates) {
                       val key = BACKey(num, dob, exp)
                       try {
@@ -535,6 +555,8 @@ jobs:
                           reconnect = true
                           if (tryPace(s, key)) {
                               ps = s
+                              winKey = key
+                              winPace = true
                               log("PACE thành công (số tài liệu: " + num + ")")
                               json.put("auth", "PACE")
                               break@outer
@@ -546,6 +568,8 @@ jobs:
                           val s = newSession(iso, true)
                           s.doBAC(key)
                           ps = s
+                          winKey = key
+                          winPace = false
                           log("BAC thành công (số tài liệu: " + num + ")")
                           json.put("auth", "BAC")
                           break@outer
@@ -553,11 +577,13 @@ jobs:
                           log("BAC thất bại với '" + num + "': " + e.message)
                       }
                   }
-                  val svc = ps
+                  var svc = ps
                   if (svc == null) {
                       log("Không xác thực được. Kiểm tra lại số CCCD / ngày sinh / ngày hết hạn.")
                       return
                   }
+                  val authKey = winKey
+                  val authPace = winPace
 
                   val ids = LinkedHashMap<Int, String>()
                   ids[0x011C] = "EF.CardAccess"
@@ -573,13 +599,29 @@ jobs:
                       val fid = entry.key
                       val name = entry.value
                       lastReadError = null
-                      val data = readFile(svc, fid)
+                      var data = readFile(svc!!, fid)
+                      if (data == null && authKey != null) {
+                          // Thử kết nối lại + xác thực lại một lần, phòng trường hợp kết nối NFC vừa bị rớt,
+                          // để không bỏ sót dữ liệu thật ra mà chip vẫn có thể cung cấp được.
+                          val ns = reauth(iso, authKey, authPace)
+                          if (ns != null) {
+                              svc = ns
+                              lastReadError = null
+                              data = readFile(svc!!, fid)
+                          }
+                      }
                       if (data == null) {
+                          val why = lastReadError ?: ""
+                          val lost = why.contains("lost", true) || why.contains("Tag was lost", true) ||
+                                     why.contains("Kết nối lại thất bại", true)
+                          if (lost) {
+                              log("\n--- " + name + ": mất kết nối với thẻ (" + why + "). Dừng đọc các file còn lại - hãy áp thẻ chắc tay và quét lại từ đầu để đọc tiếp.")
+                              break
+                          }
                           if (name.startsWith("EF.DG") || name == "EF.SOD" || name == "EF.COM" || name == "EF.CardAccess") {
                               var hint = ""
                               if (name == "EF.DG3" || name == "EF.DG4") hint = " (vân tay/mống mắt: cần EAC, điện thoại thường không đọc được)"
-                              val why = lastReadError
-                              log("\n--- " + name + ": không đọc được / không tồn tại" + hint + (if (why != null) " [" + why + "]" else ""))
+                              log("\n--- " + name + ": không đọc được / không tồn tại" + hint + (if (why.isNotEmpty()) " [" + why + "]" else ""))
                           }
                           continue
                       }
@@ -595,7 +637,7 @@ jobs:
                       log("HEX đầy đủ:\n" + hex(data))
                   }
                   json.put("files", sizes)
-                  try { svc.close() } catch (e: Exception) {}
+                  try { svc?.close() } catch (e: Exception) {}
 
                   try { saveDump(raw) } catch (e: Throwable) { log("Không lưu được file: " + e.message) }
               }
